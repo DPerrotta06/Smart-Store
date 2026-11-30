@@ -6,10 +6,8 @@ import email
 from email.utils import parsedate_to_datetime
 from email.message import EmailMessage
 from email.header import decode_header
-from dotenv import load_dotenv
 
 
-load_dotenv() #used personal email and don't want to expose myself to the internet on github
 SMTP_SERVER = "smtp.gmail.com"
 SMTP_PORT = 587
 SENDER_EMAIL = os.getenv("SENDER_EMAIL")
@@ -84,4 +82,3 @@ def wait_for_reply(fridge, timeout = 300, interval = 10):
             return answer
         time.sleep(interval)
     return False
-

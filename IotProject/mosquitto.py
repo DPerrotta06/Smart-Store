@@ -6,9 +6,6 @@ import time
 from Hardware.fan import fan
 from Hardware.alert_email import send_email, wait_for_reply
 
-COOLDOWN = 600
-pending = set()
-last_asked = {}
 
 
 
@@ -23,8 +20,23 @@ DEFAULT_LIMIT = 25.0
  
 # Latest live readings, None until the first message arrives
 sensor_data = {t: {"temperature": None, "humidity": None} for t in TOPICS}
- 
+
+# Alert emails: when each fridge was last asked about, and which fridges are waiting for an answer
+ASK_COOLDOWN = 600   # seconds between two emails about the same fridge
+last_asked = {t: 0 for t in TOPICS}
+pending = set()
+ask_lock = threading.Lock()   # MQTT messages and the email threads both touch last_asked and pending
+
 file_lock = threading.Lock()
+ 
+ 
+# --- JSON file helpers ---
+ 
+def _write(data):
+    with open(THRESHOLD_FILE, "w") as f:
+        json.dump(data, f, indent=4)
+
+
 
 
 def _ask_admin(fridge, temp, turn_on):
@@ -34,9 +46,12 @@ def _ask_admin(fridge, temp, turn_on):
         send_email(fridge, temp, question)
         if wait_for_reply(fridge):
             fan.on() if turn_on else fan.off()
+    except Exception as error:   # e.g. no internet or a wrong email password: keep the app running
+        print(f"Alert email for {fridge} failed: {error}")
     finally:
-        last_asked[fridge] = time.time()
-        pending.discard(fridge)
+        with ask_lock:
+            last_asked[fridge] = time.time()
+            pending.discard(fridge)
 
 
 def _all_under_limit():
@@ -47,12 +62,7 @@ def _all_under_limit():
             return False
     return True
 
- 
-# --- JSON file helpers ---
- 
-def _write(data):
-    with open(THRESHOLD_FILE, "w") as f:
-        json.dump(data, f, indent=4)
+
  
  
 def read_thresholds():
@@ -122,20 +132,29 @@ def on_message(_client, _userdata, msg):
         return
  
     sensor_data[msg.topic] = {"temperature": temperature, "humidity": humidity}
-    # Alert email / fan logic can go here, using read_thresholds()
-    if msg.topic in pending or time.time() - last_asked.get(msg.topic, 0) < COOLDOWN:
-        return
-    limit = read_thresholds()[msg.topic]
-    if temperature > limit and not fan.is_on():
+    check_alert(msg.topic, temperature)
+
+
+def check_alert(fridge, temp):
+    """Email the admin when the fan should change:
+    - this fridge is over its limit and the fan is off -> ask to turn it ON
+    - every fridge is back under its limit and the fan is on -> ask to turn it OFF
+    (one fan cools both fridges, so it only goes off when all of them are fine)"""
+    over = temp > read_thresholds()[fridge]
+    if over and not fan.is_on():
         turn_on = True
-    elif fan.is_on() and _all_under_limit():
+    elif not over and fan.is_on() and _all_under_limit():
         turn_on = False
     else:
         return
-    pending.add(msg.topic)
-    threading.Thread(target=_ask_admin, args=(msg.topic, temperature, turn_on), daemon=True).start()
-
-
+    with ask_lock:
+        # one email at a time per fridge, and not more often than ASK_COOLDOWN
+        if fridge in pending or time.time() - last_asked[fridge] < ASK_COOLDOWN:
+            return
+        pending.add(fridge)
+    # waiting for the reply takes up to 5 minutes: do it in the background so readings keep coming in
+    threading.Thread(target=_ask_admin, args=(fridge, temp, turn_on), daemon=True).start()
+ 
  
 client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
 client.on_connect = on_connect
@@ -143,9 +162,6 @@ client.on_message = on_message
  
  
 def start():
-    try:
-        client.connect("localhost", 1883)
-        client.loop_start()
-    except ConnectionRefusedError:
-        print("WARNING: MQTT Broker not found on localhost. Skipping MQTT for PC development.")
+    client.connect("localhost", 1883)
+    client.loop_start()
 
